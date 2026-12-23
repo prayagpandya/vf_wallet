@@ -2,9 +2,12 @@ import React from 'react';
 import { Platform } from 'react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../theme/colors';
 import { useAuth } from '../hooks/useAuth';
+import { useEmployeeLocationTracker } from '../hooks/useEmployeeLocationTracker';
+import { getAdaptiveTabBarStyle } from '../utils/navigationBar';
 
 import { AdminDashboard } from '../screens/admin/AdminDashboard';
 import { UserManagementScreen } from '../screens/admin/UserManagementScreen';
@@ -15,6 +18,7 @@ import { BonusSettingsScreen } from '../screens/admin/BonusSettingsScreen';
 import { AdminTransactionHistory } from '../screens/admin/AdminTransactionHistory';
 import { AdminProfileScreen } from '../screens/admin/AdminProfileScreen';
 import { ResetDataScreen } from '../screens/admin/ResetDataScreen';
+import { BackupRestoreScreen } from '../screens/admin/BackupRestoreScreen';
 import { TransactionDetailsScreen } from '../screens/user/TransactionDetailsScreen';
 
 export type AdminStackParamList = {
@@ -23,13 +27,20 @@ export type AdminStackParamList = {
   UserDetails: { userId: string };
   Users: { initialTab?: 'CLIENT' | 'EMPLOYEE' } | undefined;
   ClientOcrDeposit:
-    | { clientId?: string; initialMode?: 'ocr' | 'manual' }
+    | {
+        clientId?: string;
+        initialMode?: 'ocr' | 'manual';
+        imageUri?: string;
+        source?: 'gallery' | 'whatsapp_share';
+        sharedAt?: number;
+      }
     | undefined;
   ClientWithdraw: { clientId?: string } | undefined;
   BonusSettings: undefined;
   AdminTransactions: undefined;
   TransactionDetails: { transactionId: string };
   ResetData: undefined;
+  BackupRestore: undefined;
 };
 
 const Tab = createBottomTabNavigator();
@@ -37,12 +48,11 @@ const Stack = createNativeStackNavigator<AdminStackParamList>();
 
 const AdminTabNavigator = () => {
   const { isSuperAdmin, permissions } = useAuth();
+  const insets = useSafeAreaInsets();
+  const { tabBarStyle } = getAdaptiveTabBarStyle(insets);
+  useEmployeeLocationTracker();
 
-  const canViewClients =
-    isSuperAdmin ||
-    permissions.canManageClients ||
-    permissions.canSetBonus ||
-    permissions.canSetThreshold;
+  const canViewClients = true; // All staff and superadmin can view and manage clients
   const canDeposit =
     isSuperAdmin || permissions.canOcrUpload || permissions.canDeposit;
   const canWithdraw = isSuperAdmin || permissions.canWithdraw;
@@ -53,19 +63,7 @@ const AdminTabNavigator = () => {
         headerShown: false,
         tabBarActiveTintColor: colors.primary,
         tabBarInactiveTintColor: colors.textMuted,
-        tabBarStyle: {
-          backgroundColor: colors.white,
-          borderTopColor: colors.cardBorder,
-          borderTopWidth: 1,
-          height: Platform.OS === 'ios' ? 86 : 64,
-          paddingBottom: Platform.OS === 'ios' ? 24 : 10,
-          paddingTop: 8,
-          shadowColor: colors.shadowColor,
-          shadowOffset: { width: 0, height: -2 },
-          shadowOpacity: 0.05,
-          shadowRadius: 8,
-          elevation: 8,
-        },
+        tabBarStyle,
         tabBarLabelStyle: {
           fontSize: 10,
           fontWeight: '600',
@@ -174,6 +172,7 @@ export const AdminNavigator = () => {
       <Stack.Screen name="AdminTransactions" component={AdminTransactionHistory} />
       <Stack.Screen name="TransactionDetails" component={TransactionDetailsScreen} />
       <Stack.Screen name="ResetData" component={ResetDataScreen} />
+      <Stack.Screen name="BackupRestore" component={BackupRestoreScreen} />
     </Stack.Navigator>
   );
 };
