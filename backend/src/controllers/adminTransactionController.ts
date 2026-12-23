@@ -4,8 +4,6 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { Role, TransactionType, TransactionStatus } from '@prisma/client';
 import { isClientRole } from '../utils/permissions';
 import {
-  getRunningDailyBonusRate,
-  setRunningDailyBonusRate,
   setRunningDailySettings,
   getTodayDateString,
 } from '../utils/dailyBonus';
@@ -254,26 +252,26 @@ export const createClientDeposit = async (
       }
     }
 
-    // 3. Determine effective bonus percentage & calculate bonus points
-    const dailyBonusInfo = await getRunningDailyBonusRate();
+    // 3. Manual deposit bonus ONLY (no automatic daily bonus or client auto-bonus).
+    // If bonus is not given while depositing, count it as 0%.
+    const rawManualRate =
+      req.body.manualBonusPercentage !== undefined
+        ? req.body.manualBonusPercentage
+        : req.body.bonusPercentage;
+    const parsedManualRate =
+      rawManualRate !== undefined && rawManualRate !== null && rawManualRate !== ''
+        ? Number(rawManualRate)
+        : 0;
     const effectiveBonusRate =
-      client.bonusPercentage && client.bonusPercentage > 0
-        ? client.bonusPercentage
-        : dailyBonusInfo.isActive && dailyBonusInfo.percentage > 0
-        ? dailyBonusInfo.percentage
-        : 10.0; // Guaranteed running daily bonus rate
+      !isNaN(parsedManualRate) && parsedManualRate > 0
+        ? Math.min(100, parsedManualRate)
+        : 0.0;
 
-    const newDepositBonusPaise = Math.round((parsedAmountPaise * effectiveBonusRate) / 100);
+    const depositRupees = Math.round(parsedAmountPaise / 100);
+    const bonusRupees = Math.round((depositRupees * effectiveBonusRate) / 100);
+    const newDepositBonusPaise = bonusRupees * 100;
 
-    // Points Cycle Rule:
-    // If client had an active bonus in the current cycle that has not yet been deducted,
-    // that previous bonus is superseded/reverted so only the latest deposit's bonus remains active!
-    let previousBonusToRevertPaise = 0;
-    if (client.activeBonusPaise && client.activeBonusPaise > 0 && !client.isBonusDeductedInCycle) {
-      previousBonusToRevertPaise = client.activeBonusPaise;
-    }
-
-    const netPointsAddedPaise = parsedAmountPaise + newDepositBonusPaise - previousBonusToRevertPaise;
+    const netPointsAddedPaise = parsedAmountPaise + newDepositBonusPaise;
 
     // 4. AUTO-ACCEPT Atomic Transaction: Create APPROVED deposit & credit client points
     const [transaction, updatedClient] = await prisma.$transaction([
@@ -283,7 +281,7 @@ export const createClientDeposit = async (
           type: TransactionType.DEPOSIT,
           status: TransactionStatus.APPROVED,
           amountPaise: parsedAmountPaise, // Principal cash deposited
-          bonusPaise: newDepositBonusPaise, // Bonus points credited
+          bonusPaise: newDepositBonusPaise, // Manual bonus points credited (0 if none)
           cashPaidPaise: 0,
           withdrawablePaise: 0,
           utr: cleanUtr,
@@ -294,10 +292,8 @@ export const createClientDeposit = async (
             ...(typeof rawOcrData === 'object' ? rawOcrData : {}),
             notes: notes || undefined,
             bonusPercentageApplied: effectiveBonusRate,
-            dailyBonusDate: dailyBonusInfo.date,
-            previousBonusReplacedPaise: previousBonusToRevertPaise,
+            manualBonusRate: effectiveBonusRate,
             netPointsAddedPaise,
-            newActiveBonusPaise: newDepositBonusPaise,
             submissionSource: isOcrSubmission ? 'ocr' : 'manual',
           },
           processedByAdminId: req.user.userId,
@@ -323,7 +319,7 @@ export const createClientDeposit = async (
           totalBalancePaise: {
             increment: netPointsAddedPaise,
           },
-          activeBonusPaise: newDepositBonusPaise,
+          activeBonusPaise: 0,
           lastDepositAmountPaise: parsedAmountPaise,
           cycleWithdrawnPaise: 0,
           isBonusDeductedInCycle: false,
@@ -339,9 +335,10 @@ export const createClientDeposit = async (
 
     return res.status(201).json({
       success: true,
-      message: previousBonusToRevertPaise > 0
-        ? `Deposit credited! Added ${(parsedAmountPaise / 100).toLocaleString('en-IN')} Cash Points. Previous active bonus (${(previousBonusToRevertPaise / 100).toLocaleString('en-IN')} Points) was replaced with ${(newDepositBonusPaise / 100).toLocaleString('en-IN')} Points (${effectiveBonusRate}%). Total balance: ${(updatedClient.totalBalancePaise / 100).toLocaleString('en-IN')} Points.`
-        : `Deposit credited! Added ${(parsedAmountPaise / 100).toLocaleString('en-IN')} Points (Cash: ₹${(parsedAmountPaise / 100).toLocaleString('en-IN')} + ${effectiveBonusRate}% Bonus: ${(newDepositBonusPaise / 100).toLocaleString('en-IN')} Points) to ${updatedClient.name}. Total balance: ${(updatedClient.totalBalancePaise / 100).toLocaleString('en-IN')} Points.`,
+      message:
+        effectiveBonusRate > 0
+          ? `Deposit credited! Added ${(netPointsAddedPaise / 100).toLocaleString('en-IN')} Points (Cash: ₹${(parsedAmountPaise / 100).toLocaleString('en-IN')} + ${effectiveBonusRate}% Manual Bonus: ${(newDepositBonusPaise / 100).toLocaleString('en-IN')} Points) to ${updatedClient.name}. Total balance: ${(updatedClient.totalBalancePaise / 100).toLocaleString('en-IN')} Points.`
+          : `Deposit credited! Added ${(parsedAmountPaise / 100).toLocaleString('en-IN')} Points (Cash: ₹${(parsedAmountPaise / 100).toLocaleString('en-IN')}, Bonus: 0%) to ${updatedClient.name}. Total balance: ${(updatedClient.totalBalancePaise / 100).toLocaleString('en-IN')} Points.`,
       transaction: {
         ...transaction,
         bonusPercentage: effectiveBonusRate,
@@ -433,59 +430,20 @@ export const createClientWithdrawal = async (
       });
     }
 
-    // Points & Cycle Deduction Rules:
-    // Withdrawal is NOT restricted by current wallet points balance.
-    // 1. Check if any withdrawal was already done without deposit again in this cycle:
-    const wasWithdrawalAlreadyDoneInCycle = Boolean(client.isBonusDeductedInCycle);
-    const rawActiveBonus = client.activeBonusPaise || 0;
-    const inferredBonus =
-      !wasWithdrawalAlreadyDoneInCycle &&
-      client.lastDepositAmountPaise &&
-      client.totalBalancePaise > client.lastDepositAmountPaise
-        ? client.totalBalancePaise - client.lastDepositAmountPaise
-        : 0;
-    const activeBonusPaise = rawActiveBonus > 0 ? rawActiveBonus : inferredBonus;
-
-    // Full cashout net cash = Total Points - Active Bonus (e.g. 11,000 - 1,000 = 10,000 cash)
-    const fullCashoutNetCashPaise = Math.max(0, client.totalBalancePaise - activeBonusPaise);
-    const isEnteredNetCashForFullCashout =
-      Boolean(req.body.isFullCashout) ||
-      (activeBonusPaise > 0 &&
-        !wasWithdrawalAlreadyDoneInCycle &&
-        Math.abs(parsedAmountPaise - fullCashoutNetCashPaise) <= 100);
-
-    // If client requested full cashout by typing net cash (e.g. 10,000) or clicking full cashout
-    if (isEnteredNetCashForFullCashout && parsedAmountPaise < client.totalBalancePaise) {
-      parsedAmountPaise = client.totalBalancePaise;
-    }
-
+    // Direct Withdrawal (NO bonus deduction):
+    // `amountPaise` = Points cut from client wallet (defaults to cash amount or manually modified).
+    // `cashPaidPaise` = Actual Cash (INR) paid out matching screenshot.
     const previousCycleWithdrawn = client.cycleWithdrawnPaise || 0;
     const newCycleWithdrawn = previousCycleWithdrawn + parsedAmountPaise;
 
-    let bonusExcludedPaise = 0;
-    let isBonusDeductionTriggered = false;
-
-    if (wasWithdrawalAlreadyDoneInCycle) {
-      // If any withdrawal was already done without deposit again, give all demanded points
-      bonusExcludedPaise = 0;
-      isBonusDeductionTriggered = false;
-    } else {
-      // If no withdrawal done yet in this cycle:
-      // If withdrawal is equal to balance or full cashout: deduct bonus points from last deposit
-      if (
-        (parsedAmountPaise >= client.totalBalancePaise || isEnteredNetCashForFullCashout) &&
-        activeBonusPaise > 0
-      ) {
-        bonusExcludedPaise = activeBonusPaise;
-        isBonusDeductionTriggered = true;
-      } else {
-        // Partial withdrawal below balance: give all demanded points, active bonus remains in wallet
-        bonusExcludedPaise = 0;
-        isBonusDeductionTriggered = false;
-      }
-    }
-
-    const actualPayoutPaise = Math.max(0, parsedAmountPaise - bonusExcludedPaise);
+    const rawCashPaidPaise =
+      req.body.cashPaidPaise !== undefined && req.body.cashPaidPaise !== null
+        ? Number(req.body.cashPaidPaise)
+        : NaN;
+    const actualPayoutPaise =
+      !isNaN(rawCashPaidPaise) && rawCashPaidPaise > 0
+        ? Math.round(rawCashPaidPaise)
+        : parsedAmountPaise;
     const newTotalBalancePaise = Math.max(0, client.totalBalancePaise - parsedAmountPaise);
 
     const paymentAppStr = upiId
@@ -499,25 +457,25 @@ export const createClientWithdrawal = async (
       upiId: upiId || null,
       notes: notes || null,
       requestedPointsPaise: parsedAmountPaise,
-      bonusExcludedPaise,
+      bonusExcludedPaise: 0,
       actualPayoutPaise,
-      activeBonusAtStartPaise: activeBonusPaise,
-      isBonusDeductionTriggered,
+      activeBonusAtStartPaise: client.activeBonusPaise || 0,
+      isBonusDeductionTriggered: false,
       cumulativeCycleWithdrawnPaise: newCycleWithdrawn,
       balanceBeforePaise: client.totalBalancePaise,
       balanceAfterPaise: newTotalBalancePaise,
     };
 
-    // AUTO-ACCEPT Atomic Transaction: Create APPROVED withdrawal & update client balance
+    // AUTO-ACCEPT Atomic Transaction: Create APPROVED withdrawal & debit client points 1:1
     const [transaction, updatedClient] = await prisma.$transaction([
       prisma.transaction.create({
         data: {
           userId: client.id,
           type: TransactionType.WITHDRAWAL,
           status: TransactionStatus.APPROVED,
-          amountPaise: parsedAmountPaise, // Requested debited points
-          bonusPaise: bonusExcludedPaise, // Bonus points cut
-          cashPaidPaise: actualPayoutPaise, // Actual cash (INR) payout sent
+          amountPaise: parsedAmountPaise, // Points cut (e.g. 15,000 Points)
+          bonusPaise: 0, // No bonus deduction
+          cashPaidPaise: actualPayoutPaise, // Cash cut (e.g. ₹15,000)
           withdrawablePaise: actualPayoutPaise,
           imageUrl: imageUrl || screenshotUri || null,
           imageHash: imageHash || null,
@@ -546,15 +504,8 @@ export const createClientWithdrawal = async (
         where: { id: client.id },
         data: {
           totalBalancePaise: newTotalBalancePaise,
-          ...(isBonusDeductionTriggered
-            ? {
-                activeBonusPaise: 0,
-                isBonusDeductedInCycle: true,
-                cycleWithdrawnPaise: newCycleWithdrawn,
-              }
-            : {
-                cycleWithdrawnPaise: newCycleWithdrawn,
-              }),
+          cycleWithdrawnPaise: newCycleWithdrawn,
+          ...(newTotalBalancePaise === 0 ? { activeBonusPaise: 0 } : {}),
         },
         select: {
           id: true,
@@ -568,26 +519,20 @@ export const createClientWithdrawal = async (
 
     return res.status(201).json({
       success: true,
-      message: isBonusDeductionTriggered
-        ? `Withdrawal Approved! Debited ${(parsedAmountPaise / 100).toLocaleString(
-            'en-IN'
-          )} Points. Deducted ${(bonusExcludedPaise / 100).toLocaleString(
-            'en-IN'
-          )} Bonus Points. Pay ₹${(actualPayoutPaise / 100).toLocaleString(
-            'en-IN'
-          )} Cash to ${updatedClient.name}.`
-        : `Withdrawal Approved! Debited ${(parsedAmountPaise / 100).toLocaleString(
-            'en-IN'
-          )} Points. Pay ₹${(actualPayoutPaise / 100).toLocaleString('en-IN')} Cash to ${
-            updatedClient.name
-          } (Full 100% Cashout).`,
+      message: `Withdrawal Approved! ₹${(actualPayoutPaise / 100).toLocaleString(
+        'en-IN'
+      )} Cash & ${(parsedAmountPaise / 100).toLocaleString(
+        'en-IN'
+      )} Points cut for ${updatedClient.name}. Remaining Points: ${(
+        updatedClient.totalBalancePaise / 100
+      ).toLocaleString('en-IN')}.`,
       transaction: {
         ...transaction,
-        bonusDeductedPaise: bonusExcludedPaise,
+        bonusDeductedPaise: 0,
         cashPaidPaise: actualPayoutPaise,
       },
       requestedPointsPaise: parsedAmountPaise,
-      bonusDeductedPaise: bonusExcludedPaise,
+      bonusDeductedPaise: 0,
       cashPaidPaise: actualPayoutPaise,
       withdrawablePaise: actualPayoutPaise,
       clientNewBalancePaise: updatedClient.totalBalancePaise,
@@ -709,7 +654,7 @@ export const getAdminStats = async (
   res: Response
 ) => {
   try {
-    const [totalClients, totalEmployees, transactions, clientsBalanceAgg] = await Promise.all([
+    const [totalClients, totalEmployees, transactions, clientsBalanceAgg, expenseAgg] = await Promise.all([
       prisma.user.count({
         where: {
           role: { in: [Role.CLIENT, Role.USER] },
@@ -741,6 +686,13 @@ export const getAdminStats = async (
         },
         _sum: { totalBalancePaise: true, activeBonusPaise: true },
       }),
+      prisma.expense.aggregate({
+        where: {
+          isArchived: { not: true },
+        },
+        _sum: { amountPaise: true },
+        _count: true,
+      }),
     ]);
 
     let totalCashDepositedPaise = 0;
@@ -766,6 +718,11 @@ export const getAdminStats = async (
       }
     }
 
+    const totalExpensePaise = expenseAgg._sum.amountPaise || 0;
+    const expensesCount = expenseAgg._count || 0;
+    const totalSummaryPaise =
+      totalCashDepositedPaise - (totalCashWithdrawnPaise + totalExpensePaise);
+
     return res.status(200).json({
       success: true,
       stats: {
@@ -782,6 +739,13 @@ export const getAdminStats = async (
         totalPointsWithdrawnPoints: totalPointsWithdrawnPaise / 100,
         totalCashWithdrawnPaise,
         totalCashWithdrawnRupees: totalCashWithdrawnPaise / 100,
+
+        // Expense & Total Summary = Deposit - (Withdraw + Expense)
+        totalExpensePaise,
+        totalExpenseRupees: totalExpensePaise / 100,
+        expensesCount,
+        totalSummaryPaise,
+        totalSummaryRupees: totalSummaryPaise / 100,
 
         // Points Balance & Cycle Metrics
         totalClientsPointsBalancePaise: clientsBalanceAgg._sum.totalBalancePaise || 0,
@@ -818,13 +782,13 @@ export const getDailyBonusConfig = async (
   res: Response
 ) => {
   try {
-    const dailyInfo = await getRunningDailyBonusRate();
     return res.status(200).json({
       success: true,
-      ...dailyInfo,
-      message: dailyInfo.isActive
-        ? `Today's running bonus rate is ${dailyInfo.percentage}%.`
-        : 'No bonus is currently active for today (0%).',
+      percentage: 0,
+      isActive: false,
+      date: getTodayDateString(),
+      isSetForToday: false,
+      message: 'Automatic daily bonus is disabled (0%). Bonus is added manually on deposit.',
     });
   } catch (error: any) {
     console.error('Error fetching daily bonus config:', error);
