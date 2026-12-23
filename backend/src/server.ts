@@ -19,13 +19,9 @@ app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 // Healthcheck endpoint
 app.get('/health', async (_req: Request, res: Response) => {
   try {
-<<<<<<< HEAD
     await prisma.user.findFirst({
-  select: { id: true },
-});
-=======
-    await prisma.user.count();
->>>>>>> e3b385f664889abf660390c6d5690cc45cf6d896
+      select: { id: true },
+    });
 
     return res.status(200).json({
       status: 'ok',
